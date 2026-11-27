@@ -2,7 +2,7 @@
 
 ## People
 
-- Written by Alvin Wanjala
+- Written by Naguru Sai Manoj Bhargav
 - Date: March 8, 2024
 - Last Updated: April 8, 2024
 

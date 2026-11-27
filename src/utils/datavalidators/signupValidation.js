@@ -1,4 +1,5 @@
 const { body } = require("express-validator");
+const { User } = require("../../db/models");
 
 module.exports = [
   body("email")
@@ -24,5 +25,5 @@ module.exports = [
     .withMessage(
       "Password must contain at least one uppercase letter, one lowercase letter, one number, and one special character"
     ),
-  body("name").trim().not().isEmpty(),
+  body("name").trim().not().isEmpty().withMessage("Name is required"),
 ];

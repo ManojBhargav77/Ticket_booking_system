@@ -5,8 +5,8 @@
 
 1. Download the code and cd into the directory:
    ```bash
-   $ git clone git@github.com:alvyynm/ticketbookingsystem.git
-   $ cd ticketbookingsystem
+   $ git clone https://github.com/ManojBhargav77/Ticket_booking_system.git
+   $ cd Ticket_booking_system
    ```
 2. Install necessary libraries and dependencies
    ```bash

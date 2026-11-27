@@ -4,7 +4,7 @@ const { Resend } = require("resend");
 const sequelize = require("../config/database");
 const { Ticket, UserEvent, Event } = require("../db/models");
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const resend = new Resend(process.env.RESEND_API_KEY || "dummy_key");
 const resendEmail = process.env.RESEND_EMAIL;
 
 const getTickets = (req, res, next) => {
@@ -14,7 +14,7 @@ const getTickets = (req, res, next) => {
     },
   })
     .then((tickets) => {
-      res.status(200).json({
+      return res.status(200).json({
         status: "success",
         message: "Tickets data fetched successfully",
         data: tickets,
@@ -22,220 +22,208 @@ const getTickets = (req, res, next) => {
     })
     .catch((error) => {
       if (!error.statusCode) {
-        error.statusCode = 404;
+        error.statusCode = 500;
       }
       error.message = "Failed to fetch tickets data";
-      next();
+      return next(error);
     });
 };
 
-const createTicket = (req, res, next) => {
+const createTicket = async (req, res, next) => {
   const errors = validationResult(req);
 
   if (!errors.isEmpty()) {
-    const error = new Error("Invalid data received");
-    error.statusCode = 422;
-    error.data = errors.array();
-    throw error;
+    return res.status(422).json({
+      status: "error",
+      message: "Invalid data received",
+      errors: errors.array(),
+    });
   }
 
   const userEmail = resendEmail || req.email;
   const userName = req.name;
   const user_id = req.id;
   const event_id = req.body.event_id;
-  const seats_reserved = req.body.seats_reserved;
+  const seats_reserved = Number(req.body.seats_reserved);
   const ticket_type = req.body.ticket_type;
-  let ticket_price;
+  let calculatedTicketPrice = 0;
   const ticket_serial = crypto.randomUUID({ disableEntropyCache: true });
 
-  // 1. find event and check the available_seats for the event
-  Event.findByPk(event_id)
-    .then((result) => {
-      if (!result) {
-        res.status(404).json({
-          status: "error",
-          message: "Event not found",
-          data: [],
-        });
+  let ticketCreationResponse;
+
+  try {
+    // Wrap entire check-and-book workflow in a database transaction with row-level locking
+    await sequelize.transaction(async (t) => {
+      // 1. Fetch event with pessimistic row-level lock (SELECT ... FOR UPDATE)
+      const event = await Event.findByPk(event_id, {
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      if (!event) {
+        const error = new Error("Event not found");
+        error.statusCode = 404;
+        throw error;
       }
 
-      // Don't trust the ticket price from the frontend
+      // Check available seats under lock
+      if (event.available_seats <= 0) {
+        const error = new Error("Event is fully booked");
+        error.statusCode = 409;
+        throw error;
+      }
+
+      if (event.available_seats < seats_reserved) {
+        const error = new Error(
+          `Only ${event.available_seats} seats are currently available`
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      // 2. Check per-user limit of 5 seats per event under lock
+      const userExistingTickets = await Ticket.findAll({
+        where: {
+          event_id: event_id,
+          user_id: user_id,
+        },
+        transaction: t,
+      });
+
+      const totalSeatsReserved = userExistingTickets.reduce(
+        (total, reservation) => total + reservation.seats_reserved,
+        0
+      );
+      const remaining_reservations = 5 - totalSeatsReserved;
+
+      if (remaining_reservations <= 0) {
+        const error = new Error(
+          "Ticket reservation limit per event exceeded (maximum 5 seats per event)"
+        );
+        error.statusCode = 403;
+        throw error;
+      }
+
+      if (seats_reserved > remaining_reservations) {
+        const error = new Error(
+          `You can only reserve up to ${remaining_reservations} more seats for this event.`
+        );
+        error.statusCode = 403;
+        throw error;
+      }
+
+      // 3. Compute price on server side (ignore user-provided price)
       if (ticket_type === "vip") {
-        ticket_price = result.ticket_price_vip * seats_reserved;
+        calculatedTicketPrice = event.ticket_price_vip * seats_reserved;
       } else {
-        // if ticket_type === "regular"
-        ticket_price = result.ticket_price_regular * seats_reserved;
+        calculatedTicketPrice = event.ticket_price_regular * seats_reserved;
       }
 
-      const available_seats = result.available_seats;
-      // 2. calculate the number of available_seats after successful ticket reservation
-      const available_seats_after_reservation =
-        available_seats - seats_reserved;
+      // 4. Create the new ticket
+      ticketCreationResponse = await Ticket.create(
+        {
+          user_id: user_id,
+          event_id: event_id,
+          seats_reserved: seats_reserved,
+          ticket_type: ticket_type,
+          ticket_price: calculatedTicketPrice,
+          ticket_serial: ticket_serial,
+        },
+        { transaction: t }
+      );
 
-      if (available_seats == 0) {
-        // 3. if available_seats is 0, tell user event is fully booked
-        res.status(404).json({
-          status: "failed",
-          message: "Event is fully booked",
-          data: [],
-        });
-      } else {
-        // 4. if available_seats != 0:
-        // 4a. check if the number of seats the user wants to reserve are available
-        if (available_seats < seats_reserved) {
-          // 4a 1. if the user wants to reserve more than available_seats
+      // 5. Atomic decrement of available seats
+      await event.decrement("available_seats", {
+        by: seats_reserved,
+        transaction: t,
+      });
 
-          res.status(409).json({
-            status: "error",
-            message: `Only ${available_seats} seats are currently available`,
-            data: [],
-          });
-        } else {
-          // 4a 2. if seats are available, continue to reserve
-
-          let remaining_reservations;
-
-          // 5. check how many tickets the user has reserved so far for the specified event
-
-          Ticket.findAll({
-            where: {
-              event_id: event_id,
-              user_id: user_id,
-            },
-          })
-            .then(async (data) => {
-              // 6. Calculate the total seats reserved by the user for the specified event
-
-              const totalSeatsReserved = data.reduce((total, reservation) => {
-                return total + reservation.seats_reserved;
-              }, 0);
-
-              // Users can only reserve five seats per event
-              remaining_reservations = 5 - totalSeatsReserved;
-
-              // 7a. If remaining_reservations for the user is 0 or < 0, user can't reserve more tickets)
-              if (remaining_reservations === 0 || remaining_reservations < 0) {
-                res.status(403).json({
-                  status: "failed",
-                  message: "Ticket reservation limit per event exceeded",
-                  data: [],
-                });
-              } else {
-                // 7b. If user hasn't exceeded the reservation limit of 5 per event
-
-                if (remaining_reservations >= seats_reserved) {
-                  const result = await sequelize.transaction(async (t) => {
-                    try {
-                      // 8 create a new ticket
-                      const ticketCreationResponse = await Ticket.create(
-                        {
-                          user_id: user_id,
-                          event_id: event_id,
-                          seats_reserved: seats_reserved,
-                          ticket_type: ticket_type,
-                          ticket_price: ticket_price,
-                          ticket_serial: ticket_serial,
-                        },
-                        { transaction: t }
-                      );
-                      // 8a. upon successful ticket reservation,
-                      // 8a 1. reduce the number of seats_available in the event by seats_reserved
-                      await Event.upsert(
-                        {
-                          id: event_id,
-                          available_seats: available_seats_after_reservation,
-                        },
-                        { transaction: t }
-                      );
-
-                      // 8a 2. update joint table
-                      await UserEvent.create(
-                        {
-                          user_id: user_id,
-                          event_id: event_id,
-                        },
-                        { transaction: t }
-                      );
-
-                      // 9. Send email notification
-                      await resend.emails.send({
-                        from: "onboarding@resend.dev",
-                        to: userEmail,
-                        subject: "Ticket Reserved",
-                        html: `<p>Congrats, ${userName}, you've reserved a ticket</strong>!</p>`,
-                      });
-
-                      // 10. If execution reaches this point, the txn has been completed successfully, send response
-                      res.status(200).json({
-                        status: "success",
-                        message: "Ticket created successfully",
-                        data: ticketCreationResponse,
-                      });
-                    } catch (error) {
-                      // if something goes wrong in the transaction, throw an error
-                      if (!error.statusCode) {
-                        error.statusCode = 422;
-                      }
-                      error.message = "Ticket reservation failed";
-                      next(error);
-                    }
-                  });
-                } else {
-                  // if user wants to reserve more than remaining reservation
-                  res.status(403).json({
-                    status: "failed",
-                    message: `You can only reserve ${remaining_reservations} seats for this event.`,
-                    data: result,
-                  });
-                }
-              }
-            })
-            .catch((error) => {
-              if (!error.statusCode) {
-                error.statusCode = 422;
-              }
-              error.message = "Ticket reservation failed";
-              next(error);
-            });
-        }
-      }
-    })
-    .catch((error) => {
-      if (!error.statusCode) {
-        error.statusCode = 422;
-      }
-      error.message = "Ticket reservation failed";
-      next(error);
+      // 6. Record user-event relation
+      await UserEvent.create(
+        {
+          user_id: user_id,
+          event_id: event_id,
+        },
+        { transaction: t }
+      );
     });
+
+    // 7. Send email asynchronously AFTER the transaction commits successfully
+    if (process.env.RESEND_API_KEY && userEmail) {
+      resend.emails
+        .send({
+          from: "onboarding@resend.dev",
+          to: userEmail,
+          subject: "Ticket Reserved Successfully",
+          html: `<p>Congrats, <strong>${userName}</strong>! You have reserved ${seats_reserved} ${ticket_type} ticket(s). Serial: <code>${ticket_serial}</code></p>`,
+        })
+        .catch((emailErr) => {
+          console.warn("Async email sending failed:", emailErr.message);
+        });
+    }
+
+    return res.status(201).json({
+      status: "success",
+      message: "Ticket created successfully",
+      data: ticketCreationResponse,
+    });
+  } catch (error) {
+    if (!error.statusCode) {
+      error.statusCode = 422;
+    }
+    return next(error);
+  }
 };
 
 const getTicketById = (req, res, next) => {
   const ticketId = req.params.ticketId;
 
-  Ticket.findByPk(ticketId).then((ticket) => {
-    if (!ticket) {
-      res.status(404).json({
+  Ticket.findByPk(ticketId)
+    .then((ticket) => {
+      if (!ticket) {
+        return res.status(404).json({
+          status: "failed",
+          message: "No ticket found",
+          data: null,
+        });
+      }
+      return res.status(200).json({
         status: "success",
-        message: "No tickets found",
-        data: [],
+        message: "Ticket data fetched successfully",
+        data: ticket,
       });
-    }
-    res.status(404).json({
-      status: "success",
-      message: "Ticket data fetched successfully",
-      data: ticket,
+    })
+    .catch((error) => {
+      if (!error.statusCode) {
+        error.statusCode = 500;
+      }
+      return next(error);
     });
-  });
 };
 
 const verifyTicket = (req, res, next) => {
   const ticketSerial = req.body.ticket_serial;
 
-  Ticket.findAll({
+  if (!ticketSerial) {
+    return res.status(400).json({
+      status: "failed",
+      message: "ticket_serial is required",
+      data: null,
+    });
+  }
+
+  Ticket.findOne({
     where: { ticket_serial: ticketSerial },
   })
     .then((ticket) => {
-      res.status(200).json({
+      if (!ticket) {
+        return res.status(404).json({
+          status: "failed",
+          message: "Ticket is invalid or not found. Cross check serial and try again.",
+          data: null,
+        });
+      }
+      return res.status(200).json({
         status: "success",
         message: "Ticket is valid",
         data: ticket,
@@ -243,10 +231,10 @@ const verifyTicket = (req, res, next) => {
     })
     .catch((error) => {
       if (!error.statusCode) {
-        error.statusCode = 422;
+        error.statusCode = 500;
       }
-      error.message = "Ticket is invalid, cross check serial and try again.";
-      next(error);
+      error.message = "Ticket verification failed";
+      return next(error);
     });
 };
 
