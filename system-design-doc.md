@@ -2,9 +2,8 @@
 
 ## People
 
-- Written by Naguru Sai Manoj Bhargav
-- Date: March 8, 2024
-- Last Updated: April 8, 2024
+- Original System Design & Base Code: Alvin Wanjala (March 2024)
+- Extended, Audited & Hardened by: Naguru Sai Manoj Bhargav (2026)
 
 ## Overview
 
